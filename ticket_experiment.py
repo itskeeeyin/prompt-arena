@@ -322,17 +322,23 @@ def render_report(
     )
 
 
-def update_readme(path: Path, body: str) -> None:
+def update_readme(
+    path: Path,
+    body: str,
+    *,
+    start: str = README_START,
+    end: str = README_END,
+) -> None:
     """Replace the marked results block. The rest of the file stays as it is."""
     text = path.read_text(encoding="utf-8")
-    start = text.find(README_START)
-    end = text.find(README_END)
-    if start == -1 or end == -1 or end < start:
+    start_at = text.find(start)
+    end_at = text.find(end)
+    if start_at == -1 or end_at == -1 or end_at < start_at:
         raise RuntimeError(
-            f"{path} is missing the markers {README_START} and {README_END}, "
+            f"{path} is missing the markers {start} and {end}, "
             "so the results table has nowhere to go."
         )
-    updated = text[: start + len(README_START)] + "\n\n" + body.strip() + "\n\n" + text[end:]
+    updated = text[: start_at + len(start)] + "\n\n" + body.strip() + "\n\n" + text[end_at:]
     if not updated.endswith("\n"):
         updated += "\n"
     path.write_text(updated, encoding="utf-8")

@@ -1,6 +1,6 @@
 """Which Grok model the scripts call, and how a 404 is recognized.
 
-ticket_json.py, ticket_experiment.py, arena.py, and json_demo.py all use this
+ticket_json.py, ticket_experiment.py, patterns_experiment.py, arena.py, and json_demo.py all use this
 so a retired model id is changed in one place. Prices for the default model
 live next to the cost math in ticket_json.TOKEN_PRICES_USD_PER_MILLION.
 """

@@ -332,15 +332,23 @@ The log is one JSON object per call in `runs/patterns.jsonl`. The comparison is 
 
 <!-- patterns-experiment-results:start -->
 
-Not run yet. No live model calls were made, because this environment had no `XAI_API_KEY`. Nothing below is a measured result.
+Run `20261129T192150Z` on `grok-4.20-0309-non-reasoning`.
 
-The run is 10 synthetic tickets × 5 prompt patterns (50 calls) at temperature 0. The script stops at $0.50. From this folder, after `eval $(op signin)`:
+| Pattern | Calls | Valid JSON | Severity | Category | Avg input tokens | Avg output tokens | Avg latency (ms) | Cost (USD) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Baseline | 10 | 10/10 (100%) | 9/10 (90%) | 8/10 (80%) | 329 | 49 | 1084 | $0.00535 |
+| Role | 10 | 10/10 (100%) | 9/10 (90%) | 9/10 (90%) | 346 | 48 | 746 | $0.005543 |
+| Few-shot | 10 | 10/10 (100%) | 9/10 (90%) | 10/10 (100%) | 723 | 46 | 707 | $0.010188 |
+| Step-by-step | 10 | 10/10 (100%) | 8/10 (80%) | 8/10 (80%) | 384 | 47 | 693 | $0.00597 |
+| Constraints | 10 | 10/10 (100%) | 10/10 (100%) | 10/10 (100%) | 595 | 47 | 739 | $0.008613 |
 
-```bash
-./op-patterns.sh
-```
+Total: 50 calls, valid JSON 50/50 (100%), severity 45/50 (90%), category 45/50 (90%), estimated cost $0.035662.
 
-That command replaces this note with a comparison table (JSON validity, severity accuracy, category accuracy, tokens, latency, and cost) and a short note on what changed.
+Valid JSON means the reply parsed and matched the schema (severity, category, summary, next_step). Severity and category count as correct only when that JSON is valid and the value matches the hand-written label on the ticket. Cost uses `TOKEN_PRICES_USD_PER_MILLION` in `ticket_json.py`.
+
+### What changed
+
+Baseline: JSON 10 of 10, severity 9 of 10, category 8 of 10. Role: JSON 10 of 10, severity 9 of 10, category 9 of 10. Few-shot: JSON 10 of 10, severity 9 of 10, category 10 of 10. Step-by-step: JSON 10 of 10, severity 8 of 10, category 8 of 10. Constraints: JSON 10 of 10, severity 10 of 10, category 10 of 10. Role against baseline: severity 9 to 9, category 8 to 9. Few-shot against baseline: severity 9 to 9, category 8 to 10. Step-by-step against baseline: severity 9 to 8, category 8 to 8. Constraints against baseline: severity 9 to 10, category 8 to 10. Average input tokens per call: Baseline 329, Role 346, Few-shot 723, Step-by-step 384, Constraints 595. Estimated cost for these calls is $0.035662. The cap for the run is $0.50.
 
 <!-- patterns-experiment-results:end -->
 

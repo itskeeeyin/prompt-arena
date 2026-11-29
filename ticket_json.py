@@ -178,6 +178,22 @@ class CallOutcome:
     error: TicketError | None
 
 
+@dataclass
+class ChatMeasurement:
+    """One chat call after the budget check, before any log line is written."""
+
+    model: str
+    raw: str
+    input_tokens: int | None
+    output_tokens: int | None
+    latency_ms: int
+    cost_usd: float | None
+    ticket: dict | None
+    error: TicketError | None
+    error_text: str | None
+    valid: bool
+
+
 def estimate_cost_usd(input_tokens: int, output_tokens: int) -> float:
     """Estimated USD for one call.
 
@@ -408,28 +424,25 @@ def _record(
     }
 
 
-def execute_call(
+def measure_chat(
     client,
     budget: Budget,
+    messages: list[dict[str, str]],
     *,
-    ticket_text: str = SYNTHETIC_TICKET,
     temperature: float = 0.0,
-    system_prompt: bool = True,
-    log_path: Path = DEFAULT_LOG_PATH,
-    run_id: str | None = None,
     model: str | None = None,
-) -> CallOutcome:
-    """Send one chat request, validate the JSON, charge the budget, and log the call.
+) -> ChatMeasurement:
+    """Send one chat, validate the ticket JSON, and charge the budget.
 
-    InvalidJsonOutput and SchemaMismatch are returned on the outcome so a caller
-    can keep going. BudgetExceeded, ModelCallFailed, and ModelNotFound are also
-    returned after the line is written, except when the cap was already reached:
-    then no request is sent and BudgetExceeded is raised.
+    patterns_experiment.py uses this for its own prompts. execute_call uses it
+    for the Week 2 ticket, then writes the Week 2 log line.
+
+    Raises BudgetExceeded before the request when spend has already reached the
+    cap. A call that itself crosses the cap is charged and returned, with
+    BudgetExceeded on the measurement, so the caller can log it.
     """
     budget.ensure_can_call()
     model = resolve_model(model)
-    run_id = run_id or new_run_id()
-    messages = build_messages(ticket_text, system_prompt=system_prompt)
     started = time.perf_counter()
     call_error: TicketError | None = None
     try:
@@ -486,23 +499,63 @@ def execute_call(
         error_text = str(error)
     else:
         error_text = None
-
-    record = _record(
-        temperature=temperature,
-        system_prompt=system_prompt,
+    return ChatMeasurement(
+        model=model,
+        raw=raw,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         latency_ms=latency_ms,
         cost_usd=cost_usd,
-        valid=valid,
         ticket=parsed,
-        error=error_text,
-        raw=raw,
-        run_id=run_id,
+        error=error,
+        error_text=error_text,
+        valid=valid,
+    )
+
+
+def execute_call(
+    client,
+    budget: Budget,
+    *,
+    ticket_text: str = SYNTHETIC_TICKET,
+    temperature: float = 0.0,
+    system_prompt: bool = True,
+    log_path: Path = DEFAULT_LOG_PATH,
+    run_id: str | None = None,
+    model: str | None = None,
+) -> CallOutcome:
+    """Send one chat request, validate the JSON, charge the budget, and log the call.
+
+    InvalidJsonOutput and SchemaMismatch are returned on the outcome so a caller
+    can keep going. BudgetExceeded, ModelCallFailed, and ModelNotFound are also
+    returned after the line is written, except when the cap was already reached:
+    then no request is sent and BudgetExceeded is raised.
+    """
+    run_id = run_id or new_run_id()
+    messages = build_messages(ticket_text, system_prompt=system_prompt)
+    measured = measure_chat(
+        client,
+        budget,
+        messages,
+        temperature=temperature,
         model=model,
     )
+    record = _record(
+        temperature=temperature,
+        system_prompt=system_prompt,
+        input_tokens=measured.input_tokens,
+        output_tokens=measured.output_tokens,
+        latency_ms=measured.latency_ms,
+        cost_usd=measured.cost_usd,
+        valid=measured.valid,
+        ticket=measured.ticket,
+        error=measured.error_text,
+        raw=measured.raw,
+        run_id=run_id,
+        model=measured.model,
+    )
     log_call(record, log_path)
-    return CallOutcome(record=record, error=error)
+    return CallOutcome(record=record, error=measured.error)
 
 
 def classify_ticket(

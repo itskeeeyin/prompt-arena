@@ -32,6 +32,10 @@ Cost: $...                                  Cost: $...
 | `model_choice.py` | The default Grok model id, and how `PROMPT_ARENA_MODEL` / `--model` override it. |
 | `op-arena.sh` | Launcher that reads both keys from 1Password and runs `arena.py`. |
 | `op-ticket.sh` | Launcher that reads the xAI key from 1Password and runs the ticket experiment. |
+| `pattern_tickets.py` | Ten labeled synthetic tickets, plus three few-shot examples that are not scored. |
+| `patterns_experiment.py` | Runs five prompt patterns on those tickets and writes the comparison into this README. |
+| `test_patterns_experiment.py` | Offline tests for scoring, prompt building, the leak check, and the budget cap. |
+| `op-patterns.sh` | Launcher that reads the xAI key from 1Password and runs the pattern experiment. |
 
 ## Setup
 
@@ -51,7 +55,7 @@ export XAI_API_KEY="your-xai-key"
 export GOOGLE_API_KEY="your-google-key"
 ```
 
-**Option B: 1Password.** Install the [1Password CLI](https://developer.1password.com/docs/cli/), sign in with `eval $(op signin)`, and store each key as an item named `xAI API Key` and `Google API Key` in a vault called `Personal`, in a field called `credential`. `op-arena.sh` reads both items with `op read`. `op-ticket.sh` reads the xAI item the same way.
+**Option B: 1Password.** Install the [1Password CLI](https://developer.1password.com/docs/cli/), sign in with `eval $(op signin)`, and store each key as an item named `xAI API Key` and `Google API Key` in a vault called `Personal`, in a field called `credential`. `op-arena.sh` reads both items with `op read`. `op-ticket.sh` and `op-patterns.sh` read the xAI item the same way.
 
 ## Run
 
@@ -68,7 +72,7 @@ export GOOGLE_API_KEY="your-google-key"
 .venv/bin/python -m pytest
 .venv/bin/python -m pytest test_arena.py
 .venv/bin/python -m pytest test_json_demo.py
-.venv/bin/python -m pytest test_ticket_json.py test_ticket_experiment.py
+.venv/bin/python -m pytest test_ticket_json.py test_ticket_experiment.py test_patterns_experiment.py
 ```
 
 ## Week 2: one synthetic ticket, as JSON
@@ -202,6 +206,151 @@ Valid JSON means the reply parsed and matched the schema (severity, category, su
 System prompt on: 6 of 6 replies were valid JSON (100%). System prompt off: 6 of 6 replies were valid JSON (100%). Temperature 0.0: 3 distinct answers out of 6 valid replies, so some valid replies differed. Temperature 1.0: 5 distinct answers out of 6 valid replies, so some valid replies differed. Estimated cost for these calls is $0.006725. The cap for the run is $0.50.
 
 <!-- ticket-experiment-results:end -->
+
+## Week 3: prompting patterns
+
+Week 2 asked for one JSON object. Week 3 keeps that same object and changes only the instructions. The five prompts below all request `severity`, `category`, `summary`, and `next_step`. The call, the JSON check, and the $0.50 cap are the ones in `ticket_json.py`.
+
+A pattern is a way of asking. The ticket does not change. The schema does not change. What changes is the sentence you put in front of the ticket.
+
+| Pattern | What you add | Picture |
+| --- | --- | --- |
+| Baseline | The task and the four fields. Nothing else. | "Return this JSON." |
+| Role | Who is answering. | "You are a senior escalation manager." |
+| Few-shot | Two or three finished tickets, then a new one. | Example, example, example, now this one. |
+| Step-by-step | An order for the decision. | Impact, then urgency, then the JSON. |
+| Constraints | The rules written out. | What each severity means, and a summary under 25 words. |
+
+```mermaid
+flowchart TD
+  ticket["One synthetic ticket, same four JSON fields"]
+  ticket --> baseline["Baseline: task and JSON fields only"]
+  ticket --> role["Role: senior escalation manager"]
+  ticket --> few["Few-shot: three other finished tickets"]
+  ticket --> steps["Step-by-step: impact, then urgency, then the JSON"]
+  ticket --> rules["Constraints: severity rules, summary under 25 words"]
+  baseline --> score["Score JSON, severity, category, tokens, latency, cost"]
+  role --> score
+  few --> score
+  steps --> score
+  rules --> score
+```
+
+Read the diagram from the top. One ticket splits into five prompts. Each prompt comes back as JSON. The score is the same for every arrow: did it parse, did the severity match the hand-written label, did the category match, and what did the call cost.
+
+The step-by-step prompt tells the model to think about impact, then urgency. The reply is still only the JSON object. Week 2's parser rejects extra text, so the steps are a way of deciding, not words in the answer. If a model writes the steps out, that reply counts as invalid JSON.
+
+Few-shot looks like this. The examples are other tickets. The last ticket is the one that gets scored.
+
+```
+system:    return the JSON, and copy the shape of the examples
+user:      worked example (not scored)
+assistant: {"severity": "...", "category": "...", "summary": "...", "next_step": "..."}
+user:      the ticket to score
+```
+
+### The labeled tickets
+
+Ten tickets are scored. The expected severity and category were written by hand, from the rules in `pattern_tickets.py`. Those same rules are the constraints prompt. The text the model sees does not include the expected label.
+
+| Id | Severity | Category | Subject |
+| --- | --- | --- | --- |
+| `syn-checkout-down` | critical | bug | Checkout fails for every customer |
+| `syn-sso-lockout` | critical | account | Company sign-in rejects every employee |
+| `syn-double-charge` | high | billing | The card was charged twice for one invoice |
+| `syn-settings-crash` | high | bug | The Android app closes on the Settings screen |
+| `syn-export-column` | medium | bug | The contact export omits the notes column |
+| `syn-tax-line` | medium | billing | The receipt is missing the tax line |
+| `syn-receipt-copy` | low | billing | Please email another copy of a correct receipt |
+| `syn-invite-steps` | low | how_to | How do I invite a teammate? |
+| `syn-icon-pixels` | low | bug | The dark-mode icon sits a little too high |
+| `syn-kanban-wish` | low | other | Please add a board view someday |
+
+Every ticket starts with "Synthetic support ticket (practice data, not a real customer)."
+
+The short version of the severity rules:
+
+| Severity | When it fits |
+| --- | --- |
+| critical | Everyone is blocked, and there is no workaround. |
+| high | One person is blocked and has no workaround, or money was taken incorrectly. |
+| medium | Something is wrong, and the person can still finish the real task another way. |
+| low | A question, a request that does not block anyone, or a cosmetic issue. |
+
+Three more tickets are the few-shot examples. They are not scored. If one of them matches a scored ticket, the script stops with `ExampleLeak` and sends nothing. Showing the model the answer would make the score meaningless.
+
+| Id | Severity | Category | Subject | Scored? |
+| --- | --- | --- | --- | --- |
+| `ex-blank-search` | high | bug | Search shows a blank page | no |
+| `ex-refund-pending` | low | billing | Did the refund leave the account yet? | no |
+| `ex-backup-code` | medium | account | Password sign-in fails and the backup code still works | no |
+
+Those three examples do not cover every severity or every category. There is no critical example, no how-to example, and no "other" example. That is part of what the few-shot row is there to show.
+
+### How a reply is scored
+
+Temperature stays at 0, so the pattern is the thing that changes. One call per ticket per pattern is 10 × 5 = 50 calls.
+
+| Score | What "correct" means |
+| --- | --- |
+| Valid JSON | The reply parses and has the four fields, with an allowed severity and category. |
+| Severity | The JSON is valid, and `severity` matches the hand-written label. |
+| Category | The JSON is valid, and `category` matches the hand-written label. |
+| Tokens, latency, cost | The same measures as Week 2. Cost uses `TOKEN_PRICES_USD_PER_MILLION`. |
+
+An invalid reply is not given a severity or category point. A summary over 25 words is still valid JSON. The 25-word line is an instruction in the constraints prompt. This table does not grade word count.
+
+A full run is 50 short calls. At a few hundred tokens each, that is a few cents. The hard cap is still $0.50. A call that crosses the cap is logged, and the next call is not sent.
+
+`InvalidJsonOutput` and `SchemaMismatch` count as misses and the run keeps going. `ExampleLeak` and `DatasetInvalid` stop the run before any call. `MissingApiKey`, `ModelNotFound`, `ModelCallFailed`, and `BudgetExceeded` stop the run the same way they do in Week 2.
+
+| Failure | When you see it |
+| --- | --- |
+| `ExampleLeak` | A few-shot example matches a scored ticket. No call is sent. |
+| `DatasetInvalid` | A label, an id, or the size of the ticket list is wrong. No call is sent. |
+
+### Run it
+
+From this folder, after `eval $(op signin)`:
+
+```bash
+./op-patterns.sh
+```
+
+With the key already in the environment:
+
+```bash
+export XAI_API_KEY="your-xai-key"
+.venv/bin/python patterns_experiment.py
+```
+
+The model override is the same as Week 2: `./op-patterns.sh --model grok-4.3`, or set `PROMPT_ARENA_MODEL`. The dollar estimate still uses the default model's prices.
+
+The log is one JSON object per call in `runs/patterns.jsonl`. The comparison is written into the results block below.
+
+### Pattern experiment results
+
+<!-- patterns-experiment-results:start -->
+
+Run `20261129T192150Z` on `grok-4.20-0309-non-reasoning`.
+
+| Pattern | Calls | Valid JSON | Severity | Category | Avg input tokens | Avg output tokens | Avg latency (ms) | Cost (USD) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Baseline | 10 | 10/10 (100%) | 9/10 (90%) | 8/10 (80%) | 329 | 49 | 1084 | $0.00535 |
+| Role | 10 | 10/10 (100%) | 9/10 (90%) | 9/10 (90%) | 346 | 48 | 746 | $0.005543 |
+| Few-shot | 10 | 10/10 (100%) | 9/10 (90%) | 10/10 (100%) | 723 | 46 | 707 | $0.010188 |
+| Step-by-step | 10 | 10/10 (100%) | 8/10 (80%) | 8/10 (80%) | 384 | 47 | 693 | $0.00597 |
+| Constraints | 10 | 10/10 (100%) | 10/10 (100%) | 10/10 (100%) | 595 | 47 | 739 | $0.008613 |
+
+Total: 50 calls, valid JSON 50/50 (100%), severity 45/50 (90%), category 45/50 (90%), estimated cost $0.035662.
+
+Valid JSON means the reply parsed and matched the schema (severity, category, summary, next_step). Severity and category count as correct only when that JSON is valid and the value matches the hand-written label on the ticket. Cost uses `TOKEN_PRICES_USD_PER_MILLION` in `ticket_json.py`.
+
+### What changed
+
+Baseline: JSON 10 of 10, severity 9 of 10, category 8 of 10. Role: JSON 10 of 10, severity 9 of 10, category 9 of 10. Few-shot: JSON 10 of 10, severity 9 of 10, category 10 of 10. Step-by-step: JSON 10 of 10, severity 8 of 10, category 8 of 10. Constraints: JSON 10 of 10, severity 10 of 10, category 10 of 10. Role against baseline: severity 9 to 9, category 8 to 9. Few-shot against baseline: severity 9 to 9, category 8 to 10. Step-by-step against baseline: severity 9 to 8, category 8 to 8. Constraints against baseline: severity 9 to 10, category 8 to 10. Average input tokens per call: Baseline 329, Role 346, Few-shot 723, Step-by-step 384, Constraints 595. Estimated cost for these calls is $0.035662. The cap for the run is $0.50.
+
+<!-- patterns-experiment-results:end -->
 
 ## Models and rough prices
 

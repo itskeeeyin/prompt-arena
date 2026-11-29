@@ -609,19 +609,53 @@ def test_main_writes_the_pattern_table_and_keeps_the_week2_block(monkeypatch, tm
     assert "Week2 lives." not in patterns
 
 
-def test_shipped_readme_marks_week3_not_run_and_keeps_the_week2_results():
+def _week3_block_is_placeholder_or_live_results(patterns: str) -> None:
+    """The results block starts as a not-run note and is later replaced by a table.
+
+    Either shape is valid. A later live run must not fail this test, and the
+    placeholder must not be required once real numbers are in the file.
+    """
+    if "Not run yet" in patterns:
+        assert "./op-patterns.sh" in patterns
+        assert (
+            f"{len(SCORED_TICKETS)} synthetic tickets × {len(PATTERNS)} prompt patterns"
+            in patterns
+        )
+        assert "Avg latency (ms)" not in patterns
+        return
+    assert "What changed" in patterns
+    assert "Avg latency (ms)" in patterns
+    assert "Valid JSON" in patterns
+    assert "Constraints" in patterns
+    assert "grok-4.20-0309-non-reasoning" in patterns
+
+
+def test_week3_results_block_accepts_a_placeholder_and_a_filled_table():
+    placeholder = (
+        "Not run yet. No live model calls were made.\n"
+        f"{len(SCORED_TICKETS)} synthetic tickets × {len(PATTERNS)} prompt patterns\n"
+        "./op-patterns.sh\n"
+    )
+    _week3_block_is_placeholder_or_live_results(placeholder)
+    live = (
+        "Run `20261129T192150Z` on `grok-4.20-0309-non-reasoning`.\n\n"
+        "| Pattern | Calls | Valid JSON | Avg latency (ms) | Cost (USD) |\n"
+        "| Constraints | 10 | 10/10 (100%) | 739 | $0.008613 |\n\n"
+        "### What changed\n\n"
+        "Constraints: JSON 10 of 10.\n"
+    )
+    _week3_block_is_placeholder_or_live_results(live)
+
+
+def test_shipped_readme_accepts_week3_results_and_keeps_the_week2_results():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     assert README_START in text
     assert README_END in text
     assert text.find(README_START) < text.find(README_END)
     week2 = text.split(WEEK2_START)[1].split(WEEK2_END)[0]
     patterns = text.split(README_START)[1].split(README_END)[0]
-    assert "Not run yet" in patterns
-    assert "./op-patterns.sh" in patterns
-    assert (
-        f"{len(SCORED_TICKETS)} synthetic tickets × {len(PATTERNS)} prompt patterns" in patterns
-    )
-    assert "Avg latency (ms)" not in patterns
+    _week3_block_is_placeholder_or_live_results(patterns)
+    assert "./op-patterns.sh" in text
     assert "20261129T190416Z" in week2
     assert "```mermaid" in text
     for ticket in SCORED_TICKETS:

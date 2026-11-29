@@ -19,9 +19,11 @@ from ticket_experiment import (
     update_readme,
 )
 from ticket_json import (
+    DEFAULT_MODEL,
     Budget,
     BudgetExceeded,
     ModelCallFailed,
+    ModelNotFound,
     estimate_cost_usd,
 )
 
@@ -94,7 +96,7 @@ def test_invalid_json_and_schema_mismatch_do_not_stop_the_grid(tmp_path):
 
 
 def test_budget_cap_stops_the_run_after_the_call_that_crosses_it(tmp_path):
-    client = FakeClient([(GOOD, 1_000_000, 0)] * 6)
+    client = FakeClient([(GOOD, 800_000, 0)] * 6)
     records, stopped = run_experiment(
         client,
         Budget(cap_usd=0.50),
@@ -117,7 +119,7 @@ def test_budget_cap_stops_the_run_after_the_call_that_crosses_it(tmp_path):
 
 
 def test_exact_cap_blocks_the_next_call_before_it_is_sent(tmp_path):
-    client = FakeClient([(GOOD, 500_000, 0), (GOOD, 1, 1)])
+    client = FakeClient([(GOOD, 400_000, 0), (GOOD, 1, 1)])
     records, stopped = run_experiment(
         client,
         Budget(cap_usd=0.50),
@@ -143,6 +145,42 @@ def test_zero_cap_logs_nothing(tmp_path):
     report = render_report(records, cap_usd=0, stopped=stopped)
     assert "No calls were logged." in report
     assert "BudgetExceeded" in report
+
+
+def test_model_not_found_stops_the_grid(tmp_path):
+    class NotFound(Exception):
+        status_code = 404
+
+    client = FakeClient([NotFound("Error code: 404"), (GOOD, 10, 4)])
+    records, stopped = run_experiment(
+        client,
+        Budget(cap_usd=0.50),
+        repeats=1,
+        log_path=tmp_path / "experiment.jsonl",
+        model="grok-build-0.1",
+    )
+    assert isinstance(stopped, ModelNotFound)
+    assert "grok-build-0.1" in str(stopped)
+    assert "--model" in str(stopped)
+    assert "PROMPT_ARENA_MODEL" in str(stopped)
+    assert len(client.calls) == 1
+    assert client.calls[0]["model"] == "grok-build-0.1"
+    assert len(records) == 1
+    assert records[0]["model"] == "grok-build-0.1"
+
+
+def test_experiment_sends_the_override_model(tmp_path):
+    client = FakeClient([(GOOD, 10, 4)] * 4)
+    records, stopped = run_experiment(
+        client,
+        Budget(cap_usd=0.50),
+        repeats=1,
+        log_path=tmp_path / "experiment.jsonl",
+        model="grok-4.3",
+    )
+    assert stopped is None
+    assert {call["model"] for call in client.calls} == {"grok-4.3"}
+    assert {record["model"] for record in records} == {"grok-4.3"}
 
 
 def test_model_call_failure_stops_the_grid(tmp_path):
@@ -204,7 +242,7 @@ def test_report_table_covers_validity_variation_tokens_latency_and_cost():
     assert "50" in report
     assert "300" in report
     assert "### What changed" in report
-    assert "Run `demo` on `grok-build-0.1`." in report
+    assert f"Run `demo` on `{DEFAULT_MODEL}`." in report
     note = plain_language_note(records, cap_usd=0.50, stopped=None)
     assert "System prompt on: 3 of 3 replies were valid JSON (100%)." in note
     assert "System prompt off: 2 of 4 replies were valid JSON (50%)." in note

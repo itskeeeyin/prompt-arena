@@ -11,6 +11,7 @@ from arena import (
     LABEL_GROK,
     MISSING_KEY,
     MODEL_ERROR,
+    ModelNotFound,
     RATE_LIMITED_OR_NO_CREDIT,
     UNREACHABLE,
     ModelResult,
@@ -46,7 +47,7 @@ def _result(label, model, answer, seconds, input_tokens=None, output_tokens=None
 
 
 def test_side_by_side_fake_answers(monkeypatch):
-    def grok(prompt):
+    def grok(prompt, model=None):
         assert prompt == "What is a token?"
         return _result(LABEL_GROK, GROK_MODEL, "Grok answer about tokens.", 1.25, 11, 22)
 
@@ -59,7 +60,7 @@ def test_side_by_side_fake_answers(monkeypatch):
     text = compare("What is a token?")
 
     assert "Prompt: What is a token?" in text
-    assert "Grok (grok-build-0.1)" in text
+    assert f"Grok ({GROK_MODEL})" in text
     assert "Gemini (gemini-3.5-flash-lite)" in text
     assert text.index("Grok (") < text.index("Gemini (")
     assert "Grok answer about tokens." in text
@@ -73,7 +74,7 @@ def test_side_by_side_fake_answers(monkeypatch):
 
 
 def test_one_model_failure_still_shows_the_other(monkeypatch):
-    def grok(prompt):
+    def grok(prompt, model=None):
         raise MISSING_KEY("XAI_API_KEY", label=LABEL_GROK, model=GROK_MODEL)
 
     def gemini(prompt):
@@ -93,7 +94,7 @@ def test_one_model_failure_still_shows_the_other(monkeypatch):
 
 
 def test_both_failures_are_printed(monkeypatch):
-    def grok(prompt):
+    def grok(prompt, model=None):
         raise BAD_KEY("XAI_API_KEY", label=LABEL_GROK, model=GROK_MODEL)
 
     def gemini(prompt):
@@ -111,7 +112,7 @@ def test_both_failures_are_printed(monkeypatch):
 
 
 def test_omits_token_counts_when_the_api_does_not_return_them(monkeypatch):
-    def grok(prompt):
+    def grok(prompt, model=None):
         return _result(LABEL_GROK, GROK_MODEL, "Grok with no usage.", 1.0)
 
     def gemini(prompt):
@@ -133,7 +134,7 @@ def test_does_not_print_api_keys(monkeypatch):
     monkeypatch.setenv("XAI_API_KEY", "sk-test-secret-value")
     monkeypatch.setenv("GOOGLE_API_KEY", "google-test-secret-value")
 
-    def grok(prompt):
+    def grok(prompt, model=None):
         return _result(LABEL_GROK, GROK_MODEL, "leak sk-test-secret-value", 1.0, 1, 1)
 
     def gemini(prompt):
@@ -201,6 +202,28 @@ def test_model_error_redacts_the_key(monkeypatch):
     assert "[redacted]" in str(failure)
 
 
+def test_model_not_found_names_the_model_and_how_to_override():
+    failure = failure_for_status(
+        LABEL_GROK,
+        "grok-build-0.1",
+        "XAI_API_KEY",
+        404,
+        "The model grok-build-0.1 does not exist",
+    )
+    assert isinstance(failure, ModelNotFound)
+    message = str(failure)
+    assert "grok-build-0.1" in message
+    assert "PROMPT_ARENA_MODEL" in message
+    assert "--model" in message
+    assert "grok-4.20-0309-non-reasoning" in message
+
+
+def test_gemini_404_stays_a_model_error():
+    failure = failure_for_status(LABEL_GEMINI, GEMINI_MODEL, "GOOGLE_API_KEY", 404, "missing")
+    assert isinstance(failure, MODEL_ERROR)
+    assert not isinstance(failure, ModelNotFound)
+
+
 def test_unreachable_message():
     failure = UNREACHABLE(label=LABEL_GEMINI, model=GEMINI_MODEL)
     message = str(failure)
@@ -212,7 +235,7 @@ def test_unreachable_message():
 def test_default_prompt(capsys, monkeypatch):
     seen = {}
 
-    def fake_compare(prompt):
+    def fake_compare(prompt, model=None):
         seen["prompt"] = prompt
         return "comparison"
 
@@ -225,3 +248,17 @@ def test_default_prompt(capsys, monkeypatch):
 
 def test_prompt_from_the_command_line():
     assert prompt_from_args(["Explain", "tokens"]) == "Explain tokens"
+    assert prompt_from_args(["--model", "grok-4.3", "Explain", "tokens"]) == "Explain tokens"
+
+
+def test_main_passes_the_model_flag(monkeypatch):
+    seen = {}
+
+    def fake_compare(prompt, model=None):
+        seen["prompt"] = prompt
+        seen["model"] = model
+        return "ok"
+
+    monkeypatch.setattr("arena.compare", fake_compare)
+    main(["--model", "grok-4.3", "Hello"])
+    assert seen == {"prompt": "Hello", "model": "grok-4.3"}

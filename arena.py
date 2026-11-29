@@ -12,9 +12,12 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
+from model_choice import DEFAULT_MODEL, model_not_found_reason, resolve_model
+from ticket_json import TOKEN_PRICES_USD_PER_MILLION
+
 DEFAULT_PROMPT = "Explain what a context window is in two sentences for a beginner."
 XAI_BASE_URL = "https://api.x.ai/v1"
-GROK_MODEL = "grok-build-0.1"
+GROK_MODEL = DEFAULT_MODEL
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 LABEL_GROK = "Grok"
 LABEL_GEMINI = "Gemini"
@@ -22,8 +25,12 @@ COLUMN_WIDTH = 40
 REQUEST_TIMEOUT_SECONDS = 60
 
 # Dollars per 1 million tokens: (input price, output price).
+# Grok rates are TOKEN_PRICES_USD_PER_MILLION (short-context grok-4.20 non-reasoning).
 PRICES = {
-    GROK_MODEL: (1.00, 2.00),
+    GROK_MODEL: (
+        TOKEN_PRICES_USD_PER_MILLION["input"],
+        TOKEN_PRICES_USD_PER_MILLION["output"],
+    ),
     GEMINI_MODEL: (0.10, 0.40),
 }
 
@@ -84,6 +91,11 @@ class MODEL_ERROR(Failure):
         )
 
 
+class ModelNotFound(Failure):
+    def __init__(self, model: str, *, label: str = LABEL_GROK) -> None:
+        super().__init__(model_not_found_reason(model), label=label, model=model)
+
+
 @dataclass
 class ModelResult:
     label: str
@@ -131,6 +143,8 @@ def failure_for_status(
         return RATE_LIMITED_OR_NO_CREDIT(label=label, model=model)
     if status_code in (401, 403) or _is_bad_key(blob):
         return BAD_KEY(key_name, label=label, model=model)
+    if status_code == 404 and label == LABEL_GROK:
+        return ModelNotFound(model, label=label)
     detail = _redact(" ".join(server_message.split())) or "the server did not include a message"
     return MODEL_ERROR(detail, label=label, model=model)
 
@@ -168,8 +182,9 @@ def _openai_server_message(exc: APIStatusError) -> str:
     return " ".join(message.split())
 
 
-def ask_grok(prompt: str) -> ModelResult:
-    key = require_key("XAI_API_KEY", LABEL_GROK, GROK_MODEL)
+def ask_grok(prompt: str, model: str | None = None) -> ModelResult:
+    model = resolve_model(model)
+    key = require_key("XAI_API_KEY", LABEL_GROK, model)
     client = OpenAI(
         api_key=key,
         base_url=XAI_BASE_URL,
@@ -179,25 +194,25 @@ def ask_grok(prompt: str) -> ModelResult:
     started = time.perf_counter()
     try:
         response = client.chat.completions.create(
-            model=GROK_MODEL,
+            model=model,
             messages=[{"role": "user", "content": prompt}],
         )
     except APIStatusError as exc:
         raise failure_for_status(
             LABEL_GROK,
-            GROK_MODEL,
+            model,
             "XAI_API_KEY",
             exc.status_code,
             _openai_server_message(exc),
         ) from None
     except (APITimeoutError, APIConnectionError):
-        raise UNREACHABLE(label=LABEL_GROK, model=GROK_MODEL) from None
+        raise UNREACHABLE(label=LABEL_GROK, model=model) from None
     seconds = time.perf_counter() - started
     answer = response.choices[0].message.content or ""
     usage = getattr(response, "usage", None)
     return ModelResult(
         label=LABEL_GROK,
-        model=GROK_MODEL,
+        model=model,
         answer=answer,
         seconds=seconds,
         input_tokens=_count(usage, "prompt_tokens", "input_tokens"),
@@ -240,14 +255,12 @@ def ask_gemini(prompt: str) -> ModelResult:
     )
 
 
-def _attempt(ask, prompt: str) -> ModelResult | Failure:
+def _attempt(ask, prompt: str, *, label: str, model: str) -> ModelResult | Failure:
     try:
         return ask(prompt)
     except Failure as failure:
         return failure
     except Exception as exc:
-        label = LABEL_GROK if ask is ask_grok else LABEL_GEMINI
-        model = GROK_MODEL if ask is ask_grok else GEMINI_MODEL
         return MODEL_ERROR(_public_detail(exc), label=label, model=model)
 
 
@@ -306,20 +319,40 @@ def render(prompt: str, left: ModelResult | Failure, right: ModelResult | Failur
     return _redact(f"Prompt: {_redact(prompt)}\n\n{table}")
 
 
-def compare(prompt: str) -> str:
-    return render(prompt, _attempt(ask_grok, prompt), _attempt(ask_gemini, prompt))
+def compare(prompt: str, model: str | None = None) -> str:
+    grok_model = resolve_model(model)
+
+    def grok(text: str) -> ModelResult:
+        return ask_grok(text, model=grok_model)
+
+    return render(
+        prompt,
+        _attempt(grok, prompt, label=LABEL_GROK, model=grok_model),
+        _attempt(ask_gemini, prompt, label=LABEL_GEMINI, model=GEMINI_MODEL),
+    )
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Compare Grok and Gemini on the same prompt.")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Grok model id. Overrides PROMPT_ARENA_MODEL.",
+    )
+    parser.add_argument("prompt", nargs="*", help="Prompt to send to both models.")
+    return parser
 
 
 def prompt_from_args(argv: list[str] | None) -> str:
-    parser = argparse.ArgumentParser(description="Compare Grok and Gemini on the same prompt.")
-    parser.add_argument("prompt", nargs="*", help="Prompt to send to both models.")
-    args = parser.parse_args(argv)
+    args = _parser().parse_args(argv)
     text = " ".join(args.prompt).strip()
     return text or DEFAULT_PROMPT
 
 
 def main(argv: list[str] | None = None) -> None:
-    print(compare(prompt_from_args(argv)))
+    args = _parser().parse_args(argv)
+    text = " ".join(args.prompt).strip() or DEFAULT_PROMPT
+    print(compare(text, model=args.model))
 
 
 if __name__ == "__main__":

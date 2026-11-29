@@ -73,5 +73,20 @@ def test_model_request_failure_is_named_failure():
         json_demo.get_json(client, "p")
 
 
+def test_model_404_names_the_model_and_how_to_override(monkeypatch):
+    class NotFoundError(Exception):
+        status_code = 404
+
+    monkeypatch.setenv("PROMPT_ARENA_MODEL", "grok-build-0.1")
+    client = FakeClient([NotFoundError("Error code: 404")])
+    with pytest.raises(json_demo.ModelNotFound) as info:
+        json_demo.get_json(client, "p")
+    message = str(info.value)
+    assert message.startswith("ModelNotFound:")
+    assert "grok-build-0.1" in message
+    assert "PROMPT_ARENA_MODEL" in message
+    assert "--model" in message
+
+
 def test_strip_fences_leaves_plain_text_alone():
     assert json_demo.strip_fences('  {"a": 1}  ') == '{"a": 1}'

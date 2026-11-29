@@ -18,6 +18,7 @@ from ticket_json import (
     InvalidJsonOutput,
     MissingApiKey,
     SchemaMismatch,
+    MODEL_ENV,
     TicketError,
     answer_identity,
     execute_call,
@@ -68,11 +69,12 @@ def run_experiment(
     log_path: Path = DEFAULT_LOG_PATH,
     run_id: str | None = None,
     ticket_text: str = SYNTHETIC_TICKET,
+    model: str | None = None,
 ) -> tuple[list[dict], TicketError | None]:
     """Run the grid. Validation failures stay in the log and the grid continues.
 
-    BudgetExceeded and ModelCallFailed stop the run. Calls already made stay
-    in the returned list and in the JSONL file.
+    BudgetExceeded, ModelCallFailed, and ModelNotFound stop the run. Calls
+    already made stay in the returned list and in the JSONL file.
     """
     run_id = run_id or new_run_id()
     records: list[dict] = []
@@ -86,6 +88,7 @@ def run_experiment(
                 system_prompt=system_prompt,
                 log_path=log_path,
                 run_id=run_id,
+                model=model,
             )
         except TicketError as exc:
             return records, exc
@@ -270,6 +273,15 @@ def _total_line(records: list[dict]) -> str:
     )
 
 
+def _report_model(records: list[dict]) -> str:
+    names = sorted({str(record["model"]) for record in records if record.get("model")})
+    if len(names) == 1:
+        return names[0]
+    if not names:
+        return MODEL
+    return ", ".join(names)
+
+
 def render_report(
     records: list[dict],
     *,
@@ -283,11 +295,12 @@ def render_report(
         return "\n".join(lines)
 
     run_ids = sorted({str(record.get("run_id")) for record in records})
+    model_name = _report_model(records)
     if len(run_ids) == 1:
-        heading = f"Run `{run_ids[0]}` on `{MODEL}`."
+        heading = f"Run `{run_ids[0]}` on `{model_name}`."
     else:
         listed = ", ".join(f"`{run_id}`" for run_id in run_ids)
-        heading = f"Runs {listed} on `{MODEL}`."
+        heading = f"Runs {listed} on `{model_name}`."
     return "\n".join(
         [
             heading,
@@ -338,6 +351,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print the table only. Leave README.md unchanged.",
     )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=f"Model id. Overrides {MODEL_ENV}. Default: {MODEL}.",
+    )
     args = parser.parse_args(argv)
     if args.repeats < 1:
         print("repeats must be at least 1.")
@@ -362,6 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         Budget(cap_usd=args.budget),
         repeats=args.repeats,
         log_path=args.log,
+        model=args.model,
     )
     report = render_report(records, cap_usd=args.budget, stopped=stopped)
     print(report)

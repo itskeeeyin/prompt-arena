@@ -7,7 +7,7 @@ Send one prompt to two LLM APIs, Grok (xAI) and Gemini (Google), and compare the
 ![M2: LLM basics + one tool call, with the prompt-arena project](m2_graphic.png)
 
 ```
-Grok (grok-build-0.1)                       Gemini (gemini-3.5-flash-lite)
+Grok (grok-4.20-0309-non-reasoning)         Gemini (gemini-3.5-flash-lite)
 ----------------------------------------    ----------------------------------------
 <answer>                                    <answer>
 
@@ -29,6 +29,7 @@ Cost: $...                                  Cost: $...
 | `ticket_experiment.py` | Runs that ticket at two temperatures, with and without a system prompt, and writes the comparison into this README. |
 | `test_ticket_json.py` | Offline tests for parsing, cost, the budget cap, and each ticket failure. |
 | `test_ticket_experiment.py` | Offline tests for the 2×2 grid, the comparison table, and the README update. |
+| `model_choice.py` | The default Grok model id, and how `PROMPT_ARENA_MODEL` / `--model` override it. |
 | `op-arena.sh` | Launcher that reads both keys from 1Password and runs `arena.py`. |
 | `op-ticket.sh` | Launcher that reads the xAI key from 1Password and runs the ticket experiment. |
 
@@ -115,7 +116,20 @@ A log line looks like this. These numbers are placeholders, so you can see the s
 {"cost_usd": 0.00018, "data": "synthetic", "input_tokens": 120, "latency_ms": 640, "output_tokens": 40, "valid": true}
 ```
 
-Cost is `(input tokens × input price + output tokens × output price) / 1,000,000`. The prices live in one place, `TOKEN_PRICES_USD_PER_MILLION` at the top of `ticket_json.py`: **$1.00 per million input tokens** and **$2.00 per million output tokens**. Those are the rates xAI published for `grok-build-0.1` ("$1/m tokens in and $2/m tokens out" on the [model announcement](https://x.ai/news/grok-build-0-1)), and they are the same numbers in the price table below and in `arena.PRICES`. Cached input and long-context rates are not applied. Prices change; check the [xAI pricing page](https://docs.x.ai/developers/pricing) before you trust a total.
+Cost is `(input tokens × input price + output tokens × output price) / 1,000,000`. The prices live in one place, `TOKEN_PRICES_USD_PER_MILLION` in `ticket_json.py`: **$1.25 per million input tokens** and **$2.50 per million output tokens**. Those are the short-context rates (prompt under 200,000 tokens) xAI publishes for `grok-4.20-0309-non-reasoning` on the [model card](https://docs.x.ai/developers/models/grok-4.20-non-reasoning) and on the [pricing page](https://docs.x.ai/developers/pricing). Cached input ($0.20) and the long-context rates are not applied. The same two numbers are in `arena.PRICES`. Prices change; check those pages before you trust a total.
+
+The default model is `grok-4.20-0309-non-reasoning` (`model_choice.py`). It is a fast non-reasoning chat model, tied for the lowest text rate on that page, and it accepts a system prompt and a temperature. `grok-build-0.1` now returns 404, so it is no longer the default. xAI accepts temperature from 0 to 2 and samples anything above 1 as 1. This grid still uses 0.0 and 1.0.
+
+Override the model for one run:
+
+```bash
+./op-ticket.sh --model grok-4.3
+PROMPT_ARENA_MODEL=grok-4.3 ./op-ticket.sh
+.venv/bin/python ticket_json.py --model grok-4.3
+.venv/bin/python arena.py --model grok-4.3
+```
+
+The dollar estimate keeps using `TOKEN_PRICES_USD_PER_MILLION` even when you override the model. Those rates match the default model only.
 
 The hard cap is `DEFAULT_BUDGET_USD = 0.50`. A call that would pass the cap is still logged (the money is already spent), and the next call is not sent. The failure name is `BudgetExceeded`.
 
@@ -158,12 +172,13 @@ The class name is the start of the message, so you can jump from the sentence to
 | Failure | When you see it |
 | --- | --- |
 | `MissingApiKey` | `XAI_API_KEY` is empty. Export it, or use `./op-ticket.sh`. |
+| `ModelNotFound` | The API returned 404 for the model id that was sent. The message names that id and how to override it (`--model` or `PROMPT_ARENA_MODEL`). |
 | `ModelCallFailed` | The request never came back usable: network, rejected key, empty reply, or no token counts to bill. |
 | `InvalidJsonOutput` | The reply is not a JSON object. The raw text is on that log line. |
 | `SchemaMismatch` | The reply is JSON, but a field is missing, extra, or not an allowed value. |
 | `BudgetExceeded` | Estimated spend reached the cap (default $0.50) and the run stopped. |
 
-`InvalidJsonOutput` and `SchemaMismatch` count as invalid rows and the grid keeps going. The other three stop the run. The arena script further up has its own names (`MISSING_KEY`, `BAD_KEY`, and the rest). Those still belong to `arena.py`.
+`InvalidJsonOutput` and `SchemaMismatch` count as invalid rows and the grid keeps going. `MissingApiKey`, `ModelNotFound`, `ModelCallFailed`, and `BudgetExceeded` stop the run. The arena script further up has its own names (`MISSING_KEY`, `BAD_KEY`, and the rest) and uses `ModelNotFound` for a Grok 404. Those still belong to `arena.py`.
 
 ### Ticket experiment results
 
@@ -197,7 +212,7 @@ That command replaces this note with a comparison table (JSON validity, how much
 
 | Model | Input per 1M tokens | Output per 1M tokens |
 | --- | --- | --- |
-| Grok `grok-build-0.1` (via the OpenAI-compatible API at `https://api.x.ai/v1`) | $1.00 | $2.00 |
+| Grok `grok-4.20-0309-non-reasoning` (via the OpenAI-compatible API at `https://api.x.ai/v1`) | $1.25 | $2.50 |
 | Gemini `gemini-3.5-flash-lite` | $0.10 | $0.40 |
 
 Cost is estimated as `(input_tokens * input_price + output_tokens * output_price) / 1,000,000`. Prices change, so check each provider's pricing page. The two providers count tokens differently, so compare token numbers loosely.

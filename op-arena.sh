@@ -1,5 +1,8 @@
 #!/bin/bash
 # Reads both API keys from 1Password, then runs the arena. Keys are never printed.
+# Optional Grok model override:
+#   PROMPT_ARENA_MODEL=grok-4.3 ./op-arena.sh
+#   ./op-arena.sh --model grok-4.3
 cd "$(dirname "$0")" || exit 1
 
 XAI_API_KEY="$(op read "op://Personal/xAI API Key/credential")" || {
@@ -11,5 +14,8 @@ GOOGLE_API_KEY="$(op read "op://Personal/Google API Key/credential")" || {
   exit 1
 }
 export XAI_API_KEY GOOGLE_API_KEY
+if [ -n "${PROMPT_ARENA_MODEL:-}" ]; then
+  export PROMPT_ARENA_MODEL
+fi
 
 exec .venv/bin/python arena.py "$@"

@@ -6,8 +6,10 @@ import sys
 
 from openai import OpenAI
 
+from model_choice import DEFAULT_MODEL, is_model_not_found, model_not_found_reason, resolve_model
+
 XAI_BASE_URL = "https://api.x.ai/v1"
-MODEL = "grok-build-0.1"
+MODEL = DEFAULT_MODEL
 
 PROMPT = (
     "Give me a JSON object describing a made-up traveler with exactly these fields: "
@@ -36,6 +38,13 @@ class MODEL_ERROR(Failure):
     name = "MODEL_ERROR"
 
 
+class ModelNotFound(Failure):
+    name = "ModelNotFound"
+
+    def __init__(self, model: str) -> None:
+        super().__init__(model_not_found_reason(model))
+
+
 class BAD_JSON(Failure):
     name = "BAD_JSON"
 
@@ -61,12 +70,15 @@ def parse_json_object(text: str) -> dict:
 
 
 def ask(client, prompt: str) -> str:
+    model = resolve_model(None)
     try:
         response = client.chat.completions.create(
-            model=MODEL,
+            model=model,
             messages=[{"role": "user", "content": prompt}],
         )
     except Exception as exc:  # the real client raises several kinds of errors
+        if is_model_not_found(exc):
+            raise ModelNotFound(model) from None
         raise MODEL_ERROR(f"the model request failed ({type(exc).__name__}).") from None
     return response.choices[0].message.content or ""
 

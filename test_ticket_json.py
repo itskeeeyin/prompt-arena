@@ -6,18 +6,23 @@ from types import SimpleNamespace
 import pytest
 
 from arena import GROK_MODEL, PRICES
+from json_demo import MODEL as JSON_DEMO_MODEL
+from model_choice import resolve_model
 from ticket_json import (
     CATEGORIES,
     DEFAULT_BUDGET_USD,
     KEY_NAME,
     SEVERITIES,
     SYNTHETIC_TICKET,
+    DEFAULT_MODEL,
+    MODEL_ENV,
     TOKEN_PRICES_USD_PER_MILLION,
     Budget,
     BudgetExceeded,
     InvalidJsonOutput,
     MissingApiKey,
     ModelCallFailed,
+    ModelNotFound,
     SchemaMismatch,
     TicketError,
     answer_identity,
@@ -67,23 +72,29 @@ def _read_jsonl(path):
     return [json.loads(line) for line in text.splitlines()]
 
 
-def test_prices_match_the_published_grok_build_rates_and_the_arena():
-    assert TOKEN_PRICES_USD_PER_MILLION == {"input": 1.00, "output": 2.00}
+def test_prices_match_the_published_grok_rates_and_the_arena():
+    # Short-context rates from https://docs.x.ai/developers/models/grok-4.20-non-reasoning
+    assert DEFAULT_MODEL == "grok-4.20-0309-non-reasoning"
+    assert JSON_DEMO_MODEL == DEFAULT_MODEL
+    assert GROK_MODEL == DEFAULT_MODEL
+    assert TOKEN_PRICES_USD_PER_MILLION == {"input": 1.25, "output": 2.50}
     assert TOKEN_PRICES_USD_PER_MILLION["input"] == PRICES[GROK_MODEL][0]
     assert TOKEN_PRICES_USD_PER_MILLION["output"] == PRICES[GROK_MODEL][1]
     assert DEFAULT_BUDGET_USD == 0.50
 
 
 def test_cost_of_a_million_tokens_matches_the_rate_card():
-    assert estimate_cost_usd(1_000_000, 0) == pytest.approx(1.00)
-    assert estimate_cost_usd(0, 1_000_000) == pytest.approx(2.00)
+    assert estimate_cost_usd(1_000_000, 0) == pytest.approx(1.25)
+    assert estimate_cost_usd(0, 1_000_000) == pytest.approx(2.50)
     assert estimate_cost_usd(0, 0) == pytest.approx(0.0)
 
 
 def test_cost_uses_the_arena_formula():
     input_tokens, output_tokens = 500, 100
-    expected = (input_tokens * 1.00 + output_tokens * 2.00) / 1_000_000
+    prices = TOKEN_PRICES_USD_PER_MILLION
+    expected = (input_tokens * prices["input"] + output_tokens * prices["output"]) / 1_000_000
     assert estimate_cost_usd(input_tokens, output_tokens) == pytest.approx(expected)
+    assert format_usd(expected) == "$0.000875"
 
 
 def test_cost_rejects_negative_or_non_integer_counts():
@@ -101,7 +112,7 @@ def test_format_usd_keeps_small_costs_visible():
     assert format_usd(0.5) == "$0.50"
     assert format_usd(1) == "$1.00"
     assert format_usd(0) == "$0.00"
-    assert format_usd(estimate_cost_usd(500, 100)) == "$0.0007"
+    assert format_usd(estimate_cost_usd(500, 100)) == "$0.000875"
 
 
 def test_parse_valid_ticket_json():
@@ -232,7 +243,7 @@ def test_model_call_failed_names_the_cause_and_is_logged(tmp_path, monkeypatch):
     message = str(info.value)
     assert message.startswith("ModelCallFailed:")
     assert "connection reset" in message
-    assert "grok-build-0.1" in message
+    assert DEFAULT_MODEL in message
     record = _read_jsonl(log_path)[0]
     assert record["valid"] is False
     assert record["input_tokens"] is None
@@ -282,7 +293,7 @@ def test_successful_call_logs_tokens_latency_and_cost(tmp_path, monkeypatch):
         run_id="one",
     )
     assert ticket == GOOD_TICKET
-    assert client.calls[0]["model"] == "grok-build-0.1"
+    assert client.calls[0]["model"] == DEFAULT_MODEL
     assert client.calls[0]["temperature"] == 0.0
     assert client.calls[0]["messages"][0]["role"] == "system"
     record = _read_jsonl(log_path)[0]
@@ -294,7 +305,8 @@ def test_successful_call_logs_tokens_latency_and_cost(tmp_path, monkeypatch):
     assert record["error"] is None
     assert record["data"] == "synthetic"
     assert record["sample"] == "synthetic-settings-crash"
-    assert record["price_usd_per_million"] == {"input": 1.0, "output": 2.0}
+    assert record["model"] == DEFAULT_MODEL
+    assert record["price_usd_per_million"] == TOKEN_PRICES_USD_PER_MILLION
     assert record["ticket"]["severity"] == "high"
     assert budget.spent_usd == pytest.approx(record["cost_usd"])
 
@@ -372,7 +384,7 @@ def test_budget_allows_spend_that_lands_exactly_on_the_cap():
 def test_a_call_over_the_cap_is_logged_and_no_second_request_is_sent(tmp_path):
     client = FakeClient(
         [
-            (GOOD, 1_000_000, 0),
+            (GOOD, 800_000, 0),
             (GOOD, 1, 1),
         ]
     )
@@ -414,10 +426,53 @@ def test_main_prints_the_ticket_json(monkeypatch, tmp_path, capsys):
     assert "Logged to" in output
 
 
+class _NotFound(Exception):
+    status_code = 404
+
+    def __str__(self) -> str:
+        return "Error code: 404"
+
+
+def test_model_not_found_names_the_model_and_how_to_override(tmp_path):
+    client = FakeClient([_NotFound()])
+    log_path = tmp_path / "calls.jsonl"
+    with pytest.raises(ModelNotFound) as info:
+        classify_ticket(client, Budget(cap_usd=0.50), log_path=log_path, model="grok-build-0.1")
+    message = str(info.value)
+    assert message.startswith("ModelNotFound:")
+    assert "grok-build-0.1" in message
+    assert "--model" in message
+    assert MODEL_ENV in message
+    assert DEFAULT_MODEL in message
+    assert "https://docs.x.ai/developers/models" in message
+    record = _read_jsonl(log_path)[0]
+    assert record["model"] == "grok-build-0.1"
+    assert record["valid"] is False
+    assert "ModelNotFound" in record["error"]
+    assert len(client.calls) == 1
+
+
+def test_model_flag_beats_the_env_var(monkeypatch):
+    monkeypatch.setenv(MODEL_ENV, "from-env")
+    assert resolve_model(None) == "from-env"
+    assert resolve_model("  from-flag  ") == "from-flag"
+    assert resolve_model("   ") == "from-env"
+    monkeypatch.delenv(MODEL_ENV, raising=False)
+    assert resolve_model(None) == DEFAULT_MODEL
+
+
+def test_env_var_selects_the_model_sent_to_the_api(monkeypatch, tmp_path):
+    monkeypatch.setenv(MODEL_ENV, "grok-4.3")
+    client = FakeClient([(GOOD, 10, 4)])
+    classify_ticket(client, Budget(cap_usd=0.50), log_path=tmp_path / "calls.jsonl")
+    assert client.calls[0]["model"] == "grok-4.3"
+
+
 def test_every_failure_class_is_a_ticket_error():
     samples = [
         MissingApiKey(),
         ModelCallFailed("timeout"),
+        ModelNotFound("grok-build-0.1"),
         InvalidJsonOutput("the text is not valid JSON"),
         SchemaMismatch("missing summary"),
         BudgetExceeded(0.6, 0.5, already_at_cap=False),
@@ -426,6 +481,7 @@ def test_every_failure_class_is_a_ticket_error():
     assert names == [
         "MissingApiKey",
         "ModelCallFailed",
+        "ModelNotFound",
         "InvalidJsonOutput",
         "SchemaMismatch",
         "BudgetExceeded",

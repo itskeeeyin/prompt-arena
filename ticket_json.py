@@ -16,9 +16,16 @@ from pathlib import Path
 from openai import OpenAI
 
 from json_demo import parse_json_object
+from model_choice import (
+    DEFAULT_MODEL,
+    MODEL_ENV,
+    is_model_not_found,
+    model_not_found_reason,
+    resolve_model,
+)
 
 XAI_BASE_URL = "https://api.x.ai/v1"
-MODEL = "grok-build-0.1"
+MODEL = DEFAULT_MODEL
 KEY_NAME = "XAI_API_KEY"
 REQUEST_TIMEOUT_SECONDS = 60
 DEFAULT_BUDGET_USD = 0.50
@@ -26,14 +33,18 @@ DEFAULT_LOG_PATH = Path(__file__).resolve().parent / "runs" / "calls.jsonl"
 MAX_RAW_CHARS = 2000
 SAMPLE_ID = "synthetic-settings-crash"
 
-# USD per 1,000,000 tokens for grok-build-0.1.
-# Source: xAI's announcement for this model, "$1/m tokens in and $2/m tokens out"
-# (https://x.ai/news/grok-build-0-1). arena.PRICES stores the same two numbers.
-# Cached-input and long-context rates are not applied.
-# Prices change — check https://docs.x.ai/developers/pricing before a real budget.
+# USD per 1,000,000 tokens for grok-4.20-0309-non-reasoning (DEFAULT_MODEL),
+# short-context rates, meaning a prompt under 200,000 tokens.
+# Source: the pricing table on the model card
+# https://docs.x.ai/developers/models/grok-4.20-non-reasoning
+# (Input $1.25, Output $2.50). The same two numbers are on
+# https://docs.x.ai/developers/pricing. Cached input ($0.20) and the
+# long-context rates ($2.50 input / $5.00 output once the prompt reaches
+# 200k tokens) are not applied. These calls are a few hundred tokens.
+# Prices change — check those pages before a real budget.
 TOKEN_PRICES_USD_PER_MILLION = {
-    "input": 1.00,
-    "output": 2.00,
+    "input": 1.25,
+    "output": 2.50,
 }
 
 SEVERITIES = ("low", "medium", "high", "critical")
@@ -90,11 +101,17 @@ class MissingApiKey(TicketError):
 
 
 class ModelCallFailed(TicketError):
-    def __init__(self, detail: str) -> None:
+    def __init__(self, detail: str, model: str | None = None) -> None:
+        chosen = (model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
         super().__init__(
-            f"the call to {MODEL} did not return a usable reply ({detail}). "
+            f"the call to {chosen} did not return a usable reply ({detail}). "
             "Check the network, the API key, and that this model name is still available."
         )
+
+
+class ModelNotFound(TicketError):
+    def __init__(self, model: str) -> None:
+        super().__init__(model_not_found_reason(model))
 
 
 class InvalidJsonOutput(TicketError):
@@ -182,6 +199,15 @@ def redact(text: str) -> str:
     if key:
         text = text.replace(key, "[redacted]")
     return text
+
+
+def call_failure(exc: BaseException, model: str) -> TicketError:
+    """Turn a client exception into ModelNotFound or ModelCallFailed."""
+    if isinstance(exc, TicketError):
+        return exc
+    if is_model_not_found(exc):
+        return ModelNotFound(model)
+    return ModelCallFailed(failure_detail(exc), model=model)
 
 
 def failure_detail(exc: BaseException) -> str:
@@ -297,10 +323,10 @@ def _token_count(usage: object, *names: str) -> int | None:
     return None
 
 
-def _message_text(response: object) -> str:
+def _message_text(response: object, model: str) -> str:
     choices = getattr(response, "choices", None)
     if not choices:
-        raise ModelCallFailed("the response did not include a message")
+        raise ModelCallFailed("the response did not include a message", model=model)
     message = getattr(choices[0], "message", None)
     content = getattr(message, "content", None)
     if content is None:
@@ -308,7 +334,8 @@ def _message_text(response: object) -> str:
     if isinstance(content, str):
         return content
     raise ModelCallFailed(
-        f"the message content was {type(content).__name__}, which this script cannot read"
+        f"the message content was {type(content).__name__}, which this script cannot read",
+        model=model,
     )
 
 
@@ -356,6 +383,7 @@ def _record(
     error: str | None,
     raw: str,
     run_id: str,
+    model: str,
 ) -> dict:
     return {
         "cost_usd": cost_usd,
@@ -364,7 +392,7 @@ def _record(
         "input_tokens": input_tokens,
         "latency_ms": latency_ms,
         "logged_at": _stamp(),
-        "model": MODEL,
+        "model": model,
         "output_tokens": output_tokens,
         "price_usd_per_million": {
             "input": TOKEN_PRICES_USD_PER_MILLION["input"],
@@ -389,22 +417,24 @@ def execute_call(
     system_prompt: bool = True,
     log_path: Path = DEFAULT_LOG_PATH,
     run_id: str | None = None,
+    model: str | None = None,
 ) -> CallOutcome:
     """Send one chat request, validate the JSON, charge the budget, and log the call.
 
     InvalidJsonOutput and SchemaMismatch are returned on the outcome so a caller
-    can keep going. BudgetExceeded and ModelCallFailed are also returned after
-    the line is written, except when the cap was already reached: then no request
-    is sent and BudgetExceeded is raised.
+    can keep going. BudgetExceeded, ModelCallFailed, and ModelNotFound are also
+    returned after the line is written, except when the cap was already reached:
+    then no request is sent and BudgetExceeded is raised.
     """
     budget.ensure_can_call()
+    model = resolve_model(model)
     run_id = run_id or new_run_id()
     messages = build_messages(ticket_text, system_prompt=system_prompt)
     started = time.perf_counter()
     call_error: TicketError | None = None
     try:
         response = client.chat.completions.create(
-            model=MODEL,
+            model=model,
             temperature=temperature,
             messages=messages,
         )
@@ -412,7 +442,7 @@ def execute_call(
         call_error = exc
         response = None
     except Exception as exc:
-        call_error = ModelCallFailed(failure_detail(exc))
+        call_error = call_failure(exc, model)
         response = None
 
     latency_ms = int((time.perf_counter() - started) * 1000)
@@ -426,12 +456,13 @@ def execute_call(
 
     if call_error is None:
         try:
-            raw = _message_text(response)
+            raw = _message_text(response, model)
             input_tokens, output_tokens = _usage_tokens(response)
             if input_tokens is None or output_tokens is None:
                 raise ModelCallFailed(
                     "the response did not include input and output token counts, "
-                    "so the cost cannot be checked against the budget"
+                    "so the cost cannot be checked against the budget",
+                    model=model,
                 )
             cost_usd = estimate_cost_usd(input_tokens, output_tokens)
             try:
@@ -445,7 +476,7 @@ def execute_call(
         except TicketError as exc:
             call_error = exc
         except Exception as exc:
-            call_error = ModelCallFailed(failure_detail(exc))
+            call_error = call_failure(exc, model)
 
     error = budget_error or call_error or validation_error
     valid = parsed is not None and validation_error is None and call_error is None
@@ -468,6 +499,7 @@ def execute_call(
         error=error_text,
         raw=raw,
         run_id=run_id,
+        model=model,
     )
     log_call(record, log_path)
     return CallOutcome(record=record, error=error)
@@ -482,6 +514,7 @@ def classify_ticket(
     system_prompt: bool = True,
     log_path: Path = DEFAULT_LOG_PATH,
     run_id: str | None = None,
+    model: str | None = None,
 ) -> dict:
     """Classify one ticket. Raises the named failure after the call is logged."""
     outcome = execute_call(
@@ -492,12 +525,16 @@ def classify_ticket(
         system_prompt=system_prompt,
         log_path=log_path,
         run_id=run_id,
+        model=model,
     )
     if outcome.error is not None:
         raise outcome.error
     ticket = outcome.record["ticket"]
     if not isinstance(ticket, dict):
-        raise ModelCallFailed("the call was marked valid but no ticket JSON was saved")
+        raise ModelCallFailed(
+            "the call was marked valid but no ticket JSON was saved",
+            model=str(outcome.record.get("model") or DEFAULT_MODEL),
+        )
     return ticket
 
 
@@ -509,6 +546,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-system-prompt", action="store_true")
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET_USD)
     parser.add_argument("--log", type=Path, default=DEFAULT_LOG_PATH)
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=f"Model id. Overrides {MODEL_ENV}. Default: {DEFAULT_MODEL}.",
+    )
     args = parser.parse_args(argv)
     if args.budget < 0:
         print("budget must be zero or positive.")
@@ -527,6 +569,7 @@ def main(argv: list[str] | None = None) -> int:
             temperature=args.temperature,
             system_prompt=not args.no_system_prompt,
             log_path=args.log,
+            model=args.model,
         )
     except TicketError as failure:
         print(failure)

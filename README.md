@@ -25,7 +25,12 @@ Cost: $...                                  Cost: $...
 | `test_arena.py` | Offline tests for `arena.py`. They use fake answers, so no network and no keys are needed. |
 | `json_demo.py` | Gets reliable JSON out of Grok: parses the reply, and retries once with a stricter prompt if it isn't valid JSON. |
 | `test_json_demo.py` | Offline tests for `json_demo.py` (valid JSON, JSON in markdown fences, invalid JSON that triggers the retry). |
+| `ticket_json.py` | Sends one synthetic support ticket to Grok, checks the JSON, and appends tokens, latency, and cost to `runs/calls.jsonl`. |
+| `ticket_experiment.py` | Runs that ticket at two temperatures, with and without a system prompt, and writes the comparison into this README. |
+| `test_ticket_json.py` | Offline tests for parsing, cost, the budget cap, and each ticket failure. |
+| `test_ticket_experiment.py` | Offline tests for the 2×2 grid, the comparison table, and the README update. |
 | `op-arena.sh` | Launcher that reads both keys from 1Password and runs `arena.py`. |
+| `op-ticket.sh` | Launcher that reads the xAI key from 1Password and runs the ticket experiment. |
 
 ## Setup
 
@@ -45,7 +50,7 @@ export XAI_API_KEY="your-xai-key"
 export GOOGLE_API_KEY="your-google-key"
 ```
 
-**Option B: 1Password.** Install the [1Password CLI](https://developer.1password.com/docs/cli/), sign in with `eval $(op signin)`, and store each key as an item named `xAI API Key` and `Google API Key` in a vault called `Personal`, in a field called `credential`. `op-arena.sh` reads them with `op read`.
+**Option B: 1Password.** Install the [1Password CLI](https://developer.1password.com/docs/cli/), sign in with `eval $(op signin)`, and store each key as an item named `xAI API Key` and `Google API Key` in a vault called `Personal`, in a field called `credential`. `op-arena.sh` reads both items with `op read`. `op-ticket.sh` reads the xAI item the same way.
 
 ## Run
 
@@ -59,9 +64,134 @@ export GOOGLE_API_KEY="your-google-key"
 ## Run the tests
 
 ```bash
+.venv/bin/python -m pytest
 .venv/bin/python -m pytest test_arena.py
 .venv/bin/python -m pytest test_json_demo.py
+.venv/bin/python -m pytest test_ticket_json.py test_ticket_experiment.py
 ```
+
+## Week 2: one synthetic ticket, as JSON
+
+This part sends a made-up support ticket to Grok and asks for four fields:
+
+| Field | What it is |
+| --- | --- |
+| `severity` | `low`, `medium`, `high`, or `critical` |
+| `category` | `bug`, `billing`, `account`, `how_to`, or `other` |
+| `summary` | one short sentence |
+| `next_step` | one short sentence about what to do next |
+
+The ticket is practice data. The prompt, the log, and the sample id `synthetic-settings-crash` all say so. It is a mobile-app bug: Settings closes the app. There is no real customer.
+
+`ticket_json.py` reuses the fence-stripping parser in `json_demo.py`. It does not retry. The first reply is the one that gets scored, which is what the experiment needs. `json_demo.py` is still the place that shows the "try once more, stricter" pattern.
+
+### The path of one call
+
+```mermaid
+flowchart TD
+  ticket["Synthetic ticket"] --> budget{"Under the 0.50 dollar cap?"}
+  budget -->|no| stopCap["BudgetExceeded"]
+  budget -->|yes| chat["Chat request to Grok"]
+  chat -->|call fails| failed["ModelCallFailed"]
+  chat -->|reply| measure["Record tokens, latency, cost"]
+  measure --> parsed{"JSON object?"}
+  parsed -->|no| bad["InvalidJsonOutput"]
+  parsed -->|yes| schema{"Schema matches?"}
+  schema -->|no| mismatch["SchemaMismatch"]
+  schema -->|yes| fields["severity, category, summary, next_step"]
+  measure --> log["Append one JSONL line in runs/"]
+  failed --> log
+  bad --> log
+  mismatch --> log
+  fields --> log
+  log --> nextCall["Next call, or stop if this call crossed the cap"]
+```
+
+Follow the arrows. The ticket goes out only while the running total is under the cap. The reply comes back. The script writes one log line for that call, whether or not the JSON was valid. Then it either makes another call or stops.
+
+A log line looks like this. These numbers are placeholders, so you can see the shape. They are not a live result.
+
+```json
+{"cost_usd": 0.00018, "data": "synthetic", "input_tokens": 120, "latency_ms": 640, "output_tokens": 40, "valid": true}
+```
+
+Cost is `(input tokens × input price + output tokens × output price) / 1,000,000`. The prices live in one place, `TOKEN_PRICES_USD_PER_MILLION` at the top of `ticket_json.py`: **$1.00 per million input tokens** and **$2.00 per million output tokens**. Those are the rates xAI published for `grok-build-0.1` ("$1/m tokens in and $2/m tokens out" on the [model announcement](https://x.ai/news/grok-build-0-1)), and they are the same numbers in the price table below and in `arena.PRICES`. Cached input and long-context rates are not applied. Prices change; check the [xAI pricing page](https://docs.x.ai/developers/pricing) before you trust a total.
+
+The hard cap is `DEFAULT_BUDGET_USD = 0.50`. A call that would pass the cap is still logged (the money is already spent), and the next call is not sent. The failure name is `BudgetExceeded`.
+
+### Two knobs: temperature and a system prompt
+
+Temperature is how far the model may wander from its most likely wording. `0.0` stays on that wording. `1.0` may pick a different wording each time.
+
+The system prompt is a separate instruction that sits above the ticket. It says "this is synthetic" and it names the four fields. With the system prompt off, the same instructions sit in the user message, under the ticket. Both versions ask for the same JSON. The grid is there to show what moving those instructions, and turning temperature up, does to the replies.
+
+Each cell runs 3 times by default (12 calls). Change it with `--repeats`.
+
+|  | System prompt off | System prompt on |
+| --- | --- | --- |
+| Temperature 0.0 | 3 calls | 3 calls |
+| Temperature 1.0 | 3 calls | 3 calls |
+
+### Run it
+
+From this folder, with the key in the environment:
+
+```bash
+export XAI_API_KEY="your-xai-key"
+.venv/bin/python ticket_json.py
+.venv/bin/python ticket_experiment.py
+```
+
+With the key loaded from 1Password (same item `op-arena.sh` uses):
+
+```bash
+./op-ticket.sh once     # one ticket, log in runs/calls.jsonl
+./op-ticket.sh          # the 2x2 grid, log in runs/experiment.jsonl
+```
+
+`ticket_experiment.py` prints the table and writes it into the results block at the bottom of this section. Open `runs/calls.jsonl` or `runs/experiment.jsonl` to see one JSON object per call: input tokens, output tokens, latency in milliseconds, and estimated cost in USD.
+
+### When a ticket call fails
+
+The class name is the start of the message, so you can jump from the sentence to the cause.
+
+| Failure | When you see it |
+| --- | --- |
+| `MissingApiKey` | `XAI_API_KEY` is empty. Export it, or use `./op-ticket.sh`. |
+| `ModelCallFailed` | The request never came back usable: network, rejected key, empty reply, or no token counts to bill. |
+| `InvalidJsonOutput` | The reply is not a JSON object. The raw text is on that log line. |
+| `SchemaMismatch` | The reply is JSON, but a field is missing, extra, or not an allowed value. |
+| `BudgetExceeded` | Estimated spend reached the cap (default $0.50) and the run stopped. |
+
+`InvalidJsonOutput` and `SchemaMismatch` count as invalid rows and the grid keeps going. The other three stop the run. The arena script further up has its own names (`MISSING_KEY`, `BAD_KEY`, and the rest). Those still belong to `arena.py`.
+
+### Ticket experiment results
+
+<!-- ticket-experiment-results:start -->
+
+Not run yet. No live model calls were made, because this environment had no `XAI_API_KEY`. Nothing below is a measured result.
+
+Run this from the repo folder when the key is available. The default grid is 12 short calls (2 temperatures × 2 prompt settings × 3 repeats), and the script stops at $0.50:
+
+```bash
+export XAI_API_KEY="your-xai-key"
+.venv/bin/python ticket_experiment.py
+```
+
+The same grid, with the key loaded from 1Password:
+
+```bash
+./op-ticket.sh
+```
+
+That command replaces this note with a comparison table (JSON validity, how much the answers varied, tokens, latency, and cost) and a short note on what changed. One ticket on its own, with a log line in `runs/calls.jsonl`, is:
+
+```bash
+.venv/bin/python ticket_json.py
+./op-ticket.sh once
+```
+
+<!-- ticket-experiment-results:end -->
 
 ## Models and rough prices
 

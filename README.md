@@ -184,27 +184,22 @@ The class name is the start of the message, so you can jump from the sentence to
 
 <!-- ticket-experiment-results:start -->
 
-Not run yet. No live model calls were made, because this environment had no `XAI_API_KEY`. Nothing below is a measured result.
+Run `20261129T190416Z` on `grok-4.20-0309-non-reasoning`.
 
-Run this from the repo folder when the key is available. The default grid is 12 short calls (2 temperatures × 2 prompt settings × 3 repeats), and the script stops at $0.50:
+| Temperature | System prompt | Calls | Valid JSON | Variation | Avg input tokens | Avg output tokens | Avg latency (ms) | Cost (USD) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.0 | no | 3 | 3/3 (100%) | 1 of 3 | 325 | 54 | 899 | $0.001624 |
+| 0.0 | yes | 3 | 3/3 (100%) | 2 of 3 | 345 | 59 | 780 | $0.001739 |
+| 1.0 | no | 3 | 3/3 (100%) | 2 of 3 | 325 | 53 | 815 | $0.001616 |
+| 1.0 | yes | 3 | 3/3 (100%) | 3 of 3 | 345 | 60 | 1000 | $0.001746 |
 
-```bash
-export XAI_API_KEY="your-xai-key"
-.venv/bin/python ticket_experiment.py
-```
+Total: 12 calls, 12/12 (100%) valid JSON, estimated cost $0.006725.
 
-The same grid, with the key loaded from 1Password:
+Valid JSON means the reply parsed and matched the schema (severity, category, summary, next_step). Variation is distinct answers out of valid replies: 1 of 4 means the replies agreed, and 4 of 4 means every reply was different. Cost uses `TOKEN_PRICES_USD_PER_MILLION` in `ticket_json.py`.
 
-```bash
-./op-ticket.sh
-```
+### What changed
 
-That command replaces this note with a comparison table (JSON validity, how much the answers varied, tokens, latency, and cost) and a short note on what changed. One ticket on its own, with a log line in `runs/calls.jsonl`, is:
-
-```bash
-.venv/bin/python ticket_json.py
-./op-ticket.sh once
-```
+System prompt on: 6 of 6 replies were valid JSON (100%). System prompt off: 6 of 6 replies were valid JSON (100%). Temperature 0.0: 3 distinct answers out of 6 valid replies, so some valid replies differed. Temperature 1.0: 5 distinct answers out of 6 valid replies, so some valid replies differed. Estimated cost for these calls is $0.006725. The cap for the run is $0.50.
 
 <!-- ticket-experiment-results:end -->
 
